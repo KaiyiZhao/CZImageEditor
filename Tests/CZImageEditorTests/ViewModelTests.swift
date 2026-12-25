@@ -144,6 +144,30 @@ final class ViewModelTests: XCTestCase {
         try assertCorners(of: cropped, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
     }
 
+    func testRightAnglesDoNotAddTransparentEdges() async throws {
+        // The height of the thumbnail is rounded, so the frame is a little larger than the picture.
+        let image = TestImages.quadrants(size: CGSize(width: 2400, height: 1600))
+        for (percent, frame, rotatedSize) in [(0.25, FrameType.square, CGSize(width: 1600, height: 2400)),
+                                              (0.75, .square, CGSize(width: 1600, height: 2400)),
+                                              (1, .origin, CGSize(width: 2400, height: 1600))] {
+            let vm = await makeViewModel(image: image, attributes: .init(savedRotationPercent: percent))
+            vm.frameSize = frame.frameSize(imageSize: try XCTUnwrap(vm.originImage).size, campusSize: CGSize(width: 390, height: 500))
+            let cropped = try await crop(image, with: vm, applyColorFilters: true)
+            try XCTContext.runActivity(named: "Rotation \(vm.rotatedDegrees)") { _ in
+                assertSize(cropped.size, CGSize(width: frame == .origin ? 2400 : 1600, height: 1600), accuracy: 2)
+                XCTAssertLessThanOrEqual(cropped.size.width, rotatedSize.width)
+                XCTAssertLessThanOrEqual(cropped.size.height, rotatedSize.height)
+                let colors = try ColorMap(cropped)
+                for position in [0.1, 0.9] {
+                    XCTAssertNotEqual(colors.color(atX: position, y: 0), .other, "top")
+                    XCTAssertNotEqual(colors.color(atX: position, y: 1), .other, "bottom")
+                    XCTAssertNotEqual(colors.color(atX: 0, y: position), .other, "left")
+                    XCTAssertNotEqual(colors.color(atX: 1, y: position), .other, "right")
+                }
+            }
+        }
+    }
+
     func testPanIsScaledToFullImage() async throws {
         let image = TestImages.quadrants(size: CGSize(width: 3200, height: 1600))
         let vm = await makeViewModel(image: image,

@@ -218,7 +218,10 @@ class CZImageEditorViewModel: ObservableObject {
         transform.ty.round()
         
         let croppedImage = ciImage.transformed(by: transform).cropped(to: CGRect(origin: .zero, size: cropSize))
-        return croppedImage.extent.isEmpty ? nil : croppedImage
+        guard !croppedImage.extent.isEmpty else { return nil }
+        // Rotating by a right angle can make the extent larger by a tiny fraction of a pixel. Rendering would round
+        // that up to a whole pixel, which would be transparent.
+        return croppedImage.cropped(to: croppedImage.extent.insetBy(dx: 0.001, dy: 0.001).integral)
     }
     
     // MARK: - Color edits
