@@ -213,9 +213,11 @@ class CZImageEditorViewModel: ObservableObject {
     func applyFilters(input: UIImage) -> UIImage? {
         var ciImage = CIImage(image: input)
 
-        // apply rotation
+        // apply rotation (positive angles are counterclockwise in Core Image)
+        // The pixels are rotated before imageOrientation is applied, and mirroring them turns the rotation around.
+        let isMirrored = [.upMirrored, .downMirrored, .leftMirrored, .rightMirrored].contains(input.imageOrientation)
         ciImage = ciImage?.applyingFilter("CIAffineTransform",
-                                          parameters: [kCIInputTransformKey: CGAffineTransform(rotationAngle: -rotatedAngle)])
+                                          parameters: [kCIInputTransformKey: CGAffineTransform(rotationAngle: isMirrored ? rotatedAngle : -rotatedAngle)])
         
         // apply selected filter
         if let selectedFilter = selectedFilter {
