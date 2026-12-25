@@ -9,14 +9,31 @@ final class ViewModelTests: XCTestCase {
     private func makeViewModel(image: UIImage,
                                frameSize: CGSize = CGSize(width: 100, height: 100),
                                attributes: ImageEditorParameters.Attributes = .init(),
-                               filters: [CIFilter] = []) async -> CZImageEditorViewModel {
-        let vm = CZImageEditorViewModel()
+                               filters: [CIFilter] = [],
+                               renderer: BackgroundRenderer = BackgroundRenderer()) async -> CZImageEditorViewModel {
+        let vm = CZImageEditorViewModel(renderer: renderer)
         vm.frameSize = frameSize
         await vm.initializeVM(fullImage: image,
                               parameters: ImageEditorParameters(attributes: attributes),
                               filters: filters,
                               thumbnailMaxSize: 1600)
         return vm
+    }
+
+    private func crop(_ image: UIImage, with vm: CZImageEditorViewModel, applyColorFilters: Bool,
+                      file: StaticString = #filePath, line: UInt = #line) async throws -> UIImage {
+        let cropped = await vm.cropImage(originalImage: image, applyColorFilters: applyColorFilters)
+        return try XCTUnwrap(cropped, file: file, line: line)
+    }
+
+    /// Color edits are rendered in the background, so give them up to 5 seconds to show up.
+    private func waitUntil(_ condition: () throws -> Bool,
+                           file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<500 {
+            if try condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Timed out", file: file, line: line)
     }
 
     // MARK: - Loading
@@ -34,6 +51,18 @@ final class ViewModelTests: XCTestCase {
         let vm = await makeViewModel(image: image)
         assertSize(try XCTUnwrap(vm.originImage).size, CGSize(width: 1600, height: 800), accuracy: 1)
         XCTAssertTrue(vm.originFullImage === image)
+    }
+
+    func testLargeRetinaImageIsEditedAsThumbnail() async throws {
+        let image = TestImages.quadrants(size: CGSize(width: 1500, height: 750), scale: 2) // 3000 x 1500 pixels
+        let vm = await makeViewModel(image: image)
+        let editingImage = try XCTUnwrap(vm.originImage)
+        assertSize(editingImage.size * editingImage.scale, CGSize(width: 1600, height: 800), accuracy: 1)
+
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
+        XCTAssertEqual(cropped.scale, 2)
+        assertSize(cropped.size, CGSize(width: 750, height: 750), accuracy: 2)
+        try assertCorners(of: cropped, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
     }
 
     func testSavedAttributesAreLoadedAndReturned() async {
@@ -75,7 +104,7 @@ final class ViewModelTests: XCTestCase {
     func testCropKeepsCenterOfImage() async throws {
         let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
         let vm = await makeViewModel(image: image)
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 1)
         try assertCorners(of: cropped, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
     }
@@ -84,7 +113,7 @@ final class ViewModelTests: XCTestCase {
         let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
         let vm = await makeViewModel(image: image,
                                      attributes: .init(steadyPanOffset: CGSize(width: 100, height: 0)))
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 1)
         try assertCorners(of: cropped, topLeft: .red, topRight: .red, bottomLeft: .blue, bottomRight: .blue)
     }
@@ -92,7 +121,7 @@ final class ViewModelTests: XCTestCase {
     func testCropFollowsZoom() async throws {
         let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
         let vm = await makeViewModel(image: image, attributes: .init(steadyZoomScale: 2))
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 100, height: 100), accuracy: 1)
         try assertCorners(of: cropped, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
     }
@@ -101,7 +130,7 @@ final class ViewModelTests: XCTestCase {
         let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
         let vm = await makeViewModel(image: image, attributes: .init(savedRotationPercent: 0.75)) // 90 degrees
         for applyColorFilters in [true, false] {
-            let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: applyColorFilters))
+            let cropped = try await crop(image, with: vm, applyColorFilters: applyColorFilters)
             assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 2)
             try assertCorners(of: cropped, topLeft: .blue, topRight: .red, bottomLeft: .yellow, bottomRight: .green)
         }
@@ -110,7 +139,7 @@ final class ViewModelTests: XCTestCase {
     func testCropOfFullImageUsesFullResolution() async throws {
         let image = TestImages.quadrants(size: CGSize(width: 3200, height: 1600))
         let vm = await makeViewModel(image: image)
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 1600, height: 1600), accuracy: 2)
         try assertCorners(of: cropped, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
     }
@@ -119,7 +148,7 @@ final class ViewModelTests: XCTestCase {
         let image = TestImages.quadrants(size: CGSize(width: 3200, height: 1600))
         let vm = await makeViewModel(image: image,
                                      attributes: .init(steadyPanOffset: CGSize(width: 400, height: 0)))
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 1600, height: 1600), accuracy: 2)
         try assertCorners(of: cropped, topLeft: .red, topRight: .red, bottomLeft: .blue, bottomRight: .blue)
     }
@@ -129,7 +158,7 @@ final class ViewModelTests: XCTestCase {
         let vm = await makeViewModel(image: image,
                                      attributes: .init(steadyPanOffset: CGSize(width: 100, height: 0),
                                                        savedRotationPercent: 0.75)) // 90 degrees
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 2)
         try assertCorners(of: cropped, topLeft: .blue, topRight: .red, bottomLeft: .blue, bottomRight: .red)
     }
@@ -155,7 +184,7 @@ final class ViewModelTests: XCTestCase {
             let top = try image.color(atX: 0.1, y: 0.1)
             let bottom = try image.color(atX: 0.1, y: 0.9)
             for applyColorFilters in [true, false] {
-                let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: applyColorFilters))
+                let cropped = try await crop(image, with: vm, applyColorFilters: applyColorFilters)
                 try XCTContext.runActivity(named: "Orientation \(image.imageOrientation.rawValue)") { _ in
                     assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 2)
                     try assertCorners(of: cropped, topLeft: bottom, topRight: top, bottomLeft: bottom, bottomRight: top)
@@ -168,7 +197,7 @@ final class ViewModelTests: XCTestCase {
         for image in try photosInEveryOrientation() {
             let vm = await makeViewModel(image: image,
                                          attributes: .init(steadyPanOffset: CGSize(width: 100, height: 0)))
-            let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+            let cropped = try await crop(image, with: vm, applyColorFilters: true)
 
             // Panning right leaves only the left half of the picture in the frame.
             let top = try image.color(atX: 0.1, y: 0.1)
@@ -185,7 +214,7 @@ final class ViewModelTests: XCTestCase {
         let image = TestImages.quadrants(size: CGSize(width: 400, height: 200), scale: 2)
         let vm = await makeViewModel(image: image)
         for applyColorFilters in [true, false] {
-            let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: applyColorFilters))
+            let cropped = try await crop(image, with: vm, applyColorFilters: applyColorFilters)
             XCTAssertEqual(cropped.scale, 2)
             assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 1)
             try assertCorners(of: cropped, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
@@ -204,7 +233,7 @@ final class ViewModelTests: XCTestCase {
         let image = try sidewaysPhoto()
         let vm = await makeViewModel(image: image,
                                      attributes: .init(steadyPanOffset: CGSize(width: 100, height: 0)))
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = try await crop(image, with: vm, applyColorFilters: true)
         assertSize(cropped.size, CGSize(width: 200, height: 200), accuracy: 1)
         try assertCorners(of: cropped, topLeft: .blue, topRight: .blue, bottomLeft: .yellow, bottomRight: .yellow)
     }
@@ -212,7 +241,7 @@ final class ViewModelTests: XCTestCase {
     func testPreviewCropOfSidewaysPhoto() async throws {
         let image = try sidewaysPhoto()
         let vm = await makeViewModel(image: image, frameSize: CGSize(width: 100, height: 50))
-        let cropped = try XCTUnwrap(vm.cropImage(originalImage: image, applyColorFilters: false))
+        let cropped = try await crop(image, with: vm, applyColorFilters: false)
         assertSize(cropped.size, CGSize(width: 400, height: 200), accuracy: 1)
         try assertCorners(of: cropped, topLeft: .blue, topRight: .red, bottomLeft: .yellow, bottomRight: .green)
     }
@@ -220,7 +249,8 @@ final class ViewModelTests: XCTestCase {
     func testCropNeedsAFrame() async {
         let image = TestImages.quadrants(size: CGSize(width: 40, height: 20))
         let vm = await makeViewModel(image: image, frameSize: .zero)
-        XCTAssertNil(vm.cropImage(originalImage: image, applyColorFilters: true))
+        let cropped = await vm.cropImage(originalImage: image, applyColorFilters: true)
+        XCTAssertNil(cropped)
     }
 
     // MARK: - Color edits
@@ -271,14 +301,15 @@ final class ViewModelTests: XCTestCase {
         let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 40, height: 20)))
         XCTAssertEqual(try XCTUnwrap(vm.targetImage).color(atX: 0.1, y: 0.9), .blue)
         vm.selectFilter(InvertFilter())
-        XCTAssertEqual(try XCTUnwrap(vm.targetImage).color(atX: 0.1, y: 0.9), .yellow)
+        try await waitUntil { try vm.targetImage?.color(atX: 0.1, y: 0.9) == .yellow }
     }
 
     func testConfirmReturnsFullSizeImageWithAllEdits() async throws {
         let image = TestImages.quadrants(size: CGSize(width: 3200, height: 1600)) // edited as a 1600 x 800 thumbnail
         let attributes = ImageEditorParameters.Attributes(appliedFilter: InvertFilter(), steadyZoomScale: 2)
         let vm = await makeViewModel(image: image, attributes: attributes)
-        let result = try XCTUnwrap(vm.confirmedResult())
+        let confirmed = await vm.confirmedResult()
+        let result = try XCTUnwrap(confirmed)
         assertSize(result.image.size, CGSize(width: 800, height: 800), accuracy: 2)
         XCTAssertEqual(try result.image.color(atX: 0.1, y: 0.9), .yellow, "inverted blue")
         XCTAssertEqual(try result.image.color(atX: 0.9, y: 0.9), .blue, "inverted yellow")
@@ -287,32 +318,238 @@ final class ViewModelTests: XCTestCase {
     }
 
     func testConfirmReportsFailure() async {
-        XCTAssertNil(CZImageEditorViewModel().confirmedResult(), "No image loaded")
+        let withoutImage = await CZImageEditorViewModel().confirmedResult()
+        XCTAssertNil(withoutImage, "No image loaded")
         let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 40, height: 20)), frameSize: .zero)
-        XCTAssertNil(vm.confirmedResult(), "No frame to crop to")
+        let withoutFrame = await vm.confirmedResult()
+        XCTAssertNil(withoutFrame, "No frame to crop to")
     }
 
     // MARK: - Filter previews
 
-    func testFilterWithoutOutputDoesNotHideOtherPreviews() async throws {
+    func testFilterWithoutOutputDoesNotHideOtherPreviews() async {
         let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 40, height: 20)),
                                      filters: [NoOutputFilter(), CZAirFilter()])
         await vm.loadFilterPreviews()
-        for _ in 0..<100 where vm.filteredImages.isEmpty {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
         XCTAssertEqual(vm.filteredImages.map(\.name), ["Air"])
     }
 
-    func testFilterPreviewsAreLoadedForEveryFilter() async throws {
+    func testFilterPreviewsAreLoadedForEveryFilter() async {
         let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 40, height: 20)),
                                      filters: [CZOriginalFilter(), CZCrystalFilter(), CZVividFilter(), CZAirFilter()])
         await vm.loadFilterPreviews()
-        for _ in 0..<100 where vm.filteredImages.count < 4 {
-            try await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTAssertEqual(vm.filteredImages.sorted { $0.id < $1.id }.map(\.name), ["Normal", "Crystal", "Vivid", "Air"])
+        XCTAssertEqual(vm.filteredImages.map(\.name), ["Normal", "Crystal", "Vivid", "Air"])
     }
+
+    func testFilterPreviewsAreSmall() async throws {
+        let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 1600, height: 1200)),
+                                     filters: [CZOriginalFilter()])
+        await vm.loadFilterPreviews()
+        let preview = try XCTUnwrap(vm.filteredImages.first).image
+        assertSize(preview.size, CGSize(width: 300, height: 300), accuracy: 1)
+        try assertCorners(of: preview, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
+    }
+
+    func testFilterPreviewsAreUpright() async throws {
+        for image in try photosInEveryOrientation() {
+            let vm = await makeViewModel(image: image, frameSize: CGSize(width: 100, height: 50),
+                                         filters: [CZOriginalFilter()])
+            await vm.loadFilterPreviews()
+            let preview = try XCTUnwrap(vm.filteredImages.first).image
+            try XCTContext.runActivity(named: "Orientation \(image.imageOrientation.rawValue)") { _ in
+                assertSize(preview.size, CGSize(width: 400, height: 200), accuracy: 1)
+                try assertCorners(of: preview,
+                                  topLeft: image.color(atX: 0.1, y: 0.1), topRight: image.color(atX: 0.9, y: 0.1),
+                                  bottomLeft: image.color(atX: 0.1, y: 0.9), bottomRight: image.color(atX: 0.9, y: 0.9))
+            }
+        }
+    }
+
+    func testLatestFilterPreviewsWin() async throws {
+        let monitor = RenderMonitor()
+        let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 400, height: 200)),
+                                     filters: [CZOriginalFilter(), CZOriginalFilter(), CZOriginalFilter()],
+                                     renderer: monitor.makeRenderer())
+        let countBefore = monitor.renderCount
+        monitor.pause()
+        vm.steadyPanOffset = CGSize(width: 100, height: 0) // left half
+        let outdated = Task { await vm.loadFilterPreviews() }
+        try await waitUntil { monitor.renderCount == countBefore + 1 }
+        vm.steadyPanOffset = CGSize(width: -100, height: 0) // right half
+        let latest = Task { await vm.loadFilterPreviews() }
+        await Task.yield()
+        monitor.resume()
+        await outdated.value
+        await latest.value
+
+        XCTAssertEqual(monitor.renderCount - countBefore, 4, "The outdated run should stop after its first preview")
+        XCTAssertEqual(vm.filteredImages.map(\.id), [0, 1, 2])
+        for preview in vm.filteredImages {
+            try assertCorners(of: preview.image, topLeft: .green, topRight: .green, bottomLeft: .yellow, bottomRight: .yellow)
+        }
+    }
+
+    // MARK: - Rendering in the background
+
+    func testNothingIsRenderedOnTheMainThread() async throws {
+        let monitor = RenderMonitor()
+        let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 40, height: 20)),
+                                     filters: [CZOriginalFilter()],
+                                     renderer: monitor.makeRenderer())
+        vm.selectFilter(InvertFilter())
+        try await waitUntil { try vm.targetImage?.color(atX: 0.1, y: 0.9) == .yellow }
+        await vm.loadFilterPreviews()
+        let result = await vm.confirmedResult()
+        XCTAssertNotNil(result)
+        XCTAssertEqual(monitor.renderCount, 4, "loading, choosing a filter, one preview and confirming")
+        XCTAssertFalse(monitor.usedMainThread)
+    }
+
+    func testChangesDuringRenderingLeadToOneMoreImage() async throws {
+        let monitor = RenderMonitor()
+        let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 40, height: 20)),
+                                     renderer: monitor.makeRenderer())
+        let countBefore = monitor.renderCount
+        monitor.pause()
+        for step in 0...100 {
+            vm.saturationPercent = 0.5 - Double(step) * 0.0025 // ends at 0.25, which is gray
+            vm.applyFiltersToTarget()
+            await Task.yield()
+        }
+        try await waitUntil { monitor.renderCount == countBefore + 1 }
+        monitor.resume()
+        try await waitUntil { try vm.targetImage?.color(atX: 0.1, y: 0.1) == .other }
+        XCTAssertEqual(monitor.renderCount - countBefore, 2)
+    }
+
+    func testChangeWhileReloadingIsDiscarded() async throws {
+        let monitor = RenderMonitor()
+        let image = TestImages.quadrants(size: CGSize(width: 40, height: 20))
+        let vm = await makeViewModel(image: image, renderer: monitor.makeRenderer())
+        let countBefore = monitor.renderCount
+
+        // The editor appears again, and the user chooses a filter before it has loaded.
+        monitor.pause()
+        let reload = Task {
+            await vm.initializeVM(fullImage: image, parameters: ImageEditorParameters(), filters: [], thumbnailMaxSize: 1600)
+        }
+        try await waitUntil { monitor.renderCount == countBefore + 1 }
+        vm.selectFilter(InvertFilter())
+        await Task.yield()
+        monitor.resume()
+        await reload.value
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(vm.outputAttributes(), ImageEditorParameters.Attributes())
+        XCTAssertEqual(try XCTUnwrap(vm.targetImage).color(atX: 0.1, y: 0.9), .blue, "the picture has to match the attributes")
+    }
+
+    func testFiltersThatMoveOrResizeTheImageKeepItsSize() async throws {
+        let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
+        let transforms = [CGAffineTransform(scaleX: 1.5, y: 1.5), CGAffineTransform(scaleX: 0.5, y: 0.5),
+                          CGAffineTransform(translationX: 40, y: 0)]
+        for transform in transforms {
+            let vm = await makeViewModel(image: image, attributes: .init(appliedFilter: TransformFilter(transform)))
+            assertSize(try XCTUnwrap(vm.targetImage).size, image.size)
+        }
+    }
+
+    func testChangeDuringRenderingIsNotLost() async throws {
+        let vm = await makeViewModel(image: TestImages.quadrants(size: CGSize(width: 1600, height: 800)))
+        vm.selectFilter(InvertFilter())
+        await Task.yield() // lets rendering start
+        vm.selectFilter(CZOriginalFilter())
+        vm.saturationPercent = 0.25
+        vm.applyFiltersToTarget()
+        try await waitUntil {
+            try vm.targetImage?.color(atX: 0.1, y: 0.9) == .other && vm.targetImage?.color(atX: 0.1, y: 0.1) == .other
+        }
+    }
+
+    func testRevertDiscardsUnfinishedRendering() async throws {
+        let image = TestImages.quadrants(size: CGSize(width: 1600, height: 800))
+        let vm = await makeViewModel(image: image)
+        vm.selectFilter(InvertFilter())
+        await Task.yield() // lets rendering start
+        vm.revertChanges()
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertTrue(vm.targetImage === image)
+
+        // Later edits still work.
+        vm.selectFilter(InvertFilter())
+        try await waitUntil { try vm.targetImage?.color(atX: 0.1, y: 0.9) == .yellow }
+    }
+
+    func testSavedEditsAreShownFromTheStart() async throws {
+        let vm = CZImageEditorViewModel()
+        var firstShownImage: UIImage?
+        let subscription = vm.$targetImage.sink { image in
+            firstShownImage = firstShownImage ?? image
+        }
+        await vm.initializeVM(fullImage: TestImages.quadrants(size: CGSize(width: 40, height: 20)),
+                              parameters: ImageEditorParameters(attributes: .init(appliedFilter: InvertFilter())),
+                              filters: [],
+                              thumbnailMaxSize: 1600)
+        subscription.cancel()
+        XCTAssertEqual(try XCTUnwrap(firstShownImage).color(atX: 0.1, y: 0.9), .yellow)
+    }
+
+    func testRotationIsLeftToTheView() async throws {
+        let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
+        let vm = await makeViewModel(image: image, attributes: .init(savedRotationPercent: 0.6))
+        let shown = try XCTUnwrap(vm.targetImage)
+        assertSize(shown.size, image.size)
+        try assertCorners(of: shown, topLeft: .red, topRight: .green, bottomLeft: .blue, bottomRight: .yellow)
+    }
+}
+
+/// Renders like the editor does, but can be paused and keeps track of what happened.
+private final class RenderMonitor {
+    private let context = CIContext()
+    private let condition = NSCondition()
+    private var isPaused = false
+    private var startedCount = 0
+    private var startedOnMainThread = false
+
+    /// Includes an image that is waiting for resume().
+    var renderCount: Int { locked { startedCount } }
+    var usedMainThread: Bool { locked { startedOnMainThread } }
+
+    func pause() { locked { isPaused = true } }
+
+    func resume() {
+        locked { isPaused = false }
+        condition.broadcast()
+    }
+
+    func makeRenderer() -> BackgroundRenderer {
+        BackgroundRenderer { image, rect in
+            self.condition.lock()
+            self.startedCount += 1
+            if Thread.isMainThread { self.startedOnMainThread = true }
+            while self.isPaused && !Thread.isMainThread { self.condition.wait() }
+            self.condition.unlock()
+            return self.context.createCGImage(image, from: rect)
+        }
+    }
+
+    private func locked<Value>(_ body: () -> Value) -> Value {
+        condition.lock()
+        defer { condition.unlock() }
+        return body()
+    }
+}
+
+private final class TransformFilter: CIFilter {
+    @objc dynamic var inputImage: CIImage?
+    private var transform = CGAffineTransform.identity
+
+    convenience init(_ transform: CGAffineTransform) {
+        self.init()
+        self.transform = transform
+    }
+
+    override var outputImage: CIImage? { inputImage?.transformed(by: transform) }
 }
 
 private final class NoOutputFilter: CIFilter {

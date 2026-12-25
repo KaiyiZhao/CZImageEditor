@@ -10,8 +10,10 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import SwiftUI
 
+@MainActor
 class CZImageEditorViewModel: ObservableObject {
     @Published var originImage: UIImage? = nil
+    /// originImage with the filter and color edits. The view does the rotation, zooming and panning.
     @Published var targetImage: UIImage? = nil
     @Published var filteredImages: [FilteredImage] = []
     var originFullImage: UIImage? = nil
@@ -19,8 +21,13 @@ class CZImageEditorViewModel: ObservableObject {
     var frameSize: CGSize = .zero
     
     @Published var selectedFilter: CIFilter? = nil
-    let context = CIContext()
     var filters: [CIFilter] = []
+    
+    private let renderer: BackgroundRenderer
+    private var originCIImage: CIImage? = nil
+    private var targetRenderTask: Task<Void, Never>? = nil
+    private var targetIsOutdated = false
+    private var latestPreviewRun = 0
     
     // Editing values
     @Published var steadyPanOffset: CGSize = .zero
@@ -31,6 +38,10 @@ class CZImageEditorViewModel: ObservableObject {
     @Published var saturationPercent: Double = 0.5
     @Published var sharpenPercent: Double = 0.5
     @Published var warmthPercent: Double = 0.5
+    
+    init(renderer: BackgroundRenderer = BackgroundRenderer()) {
+        self.renderer = renderer
+    }
     
     var roundedZoomScale: Double {
         round(steadyZoomScale * 10000) / 10000.0
@@ -47,22 +58,30 @@ class CZImageEditorViewModel: ObservableObject {
     }
     
     func initializeVM(fullImage: UIImage, parameters: ImageEditorParameters, filters: [CIFilter], thumbnailMaxSize: CGFloat) async {
-        let imageSize = fullImage.size
-        let targetSize = imageSize * CGSize(width: thumbnailMaxSize, height: thumbnailMaxSize).minRatio(with: imageSize)
-        
+        // Rendering time depends on the number of pixels, so ignore the scale of @2x and @3x images here.
+        let pixelSize = fullImage.size * fullImage.scale
         var editingImage = fullImage
-        if max(imageSize.width, imageSize.height) > thumbnailMaxSize, let thumbnail = await fullImage.byPreparingThumbnail(ofSize: targetSize) {
-            editingImage = thumbnail
+        if max(pixelSize.width, pixelSize.height) > thumbnailMaxSize, let cgImage = fullImage.cgImage {
+            let targetSize = pixelSize * CGSize(width: thumbnailMaxSize, height: thumbnailMaxSize).minRatio(with: pixelSize)
+            let unscaledImage = UIImage(cgImage: cgImage, scale: 1, orientation: fullImage.imageOrientation)
+            editingImage = await unscaledImage.byPreparingThumbnail(ofSize: targetSize) ?? fullImage
         }
-        await MainActor.run { [editingImage] in
-            // Publishing originImage makes the view load the filter previews, so set what they need first.
-            self.filters = filters
-            originFullImage = fullImage
-            originImage = editingImage
-            targetImage = editingImage
-            loadAttributes(attributes: parameters.attributes)
-            applyFiltersToTarget()
+        // Render saved edits before showing anything, so the unedited image doesn't flash up first.
+        let editingCIImage = CIImage(image: editingImage)
+        var editedImage: UIImage? = nil
+        if let editingCIImage = editingCIImage {
+            editedImage = await render(colorEdited(editingCIImage, with: parameters.attributes), like: editingImage)
         }
+        
+        // The saved edits replace changes made while loading.
+        cancelTargetRendering()
+        // Publishing originImage makes the view load the filter previews, so set what they need first.
+        self.filters = filters
+        originFullImage = fullImage
+        originCIImage = editingCIImage
+        originImage = editingImage
+        targetImage = editedImage ?? editingImage
+        loadAttributes(attributes: parameters.attributes)
     }
     
     func loadAttributes(attributes: ImageEditorParameters.Attributes) {
@@ -97,156 +116,175 @@ class CZImageEditorViewModel: ObservableObject {
     
     /// Shows the original image again. Nothing is saved until the user confirms.
     func revertChanges() {
+        cancelTargetRendering()
         loadAttributes(attributes: .init())
         targetImage = originImage
     }
     
     /// The edited image in full size with the parameters that produced it, or nil if it can't be created.
-    func confirmedResult() -> (image: UIImage, parameters: ImageEditorParameters)? {
-        guard let originFullImage = originFullImage,
-              let finalImage = cropImage(originalImage: originFullImage, applyColorFilters: true)
-        else { return nil }
-        return (finalImage, outputParameters())
+    func confirmedResult() async -> (image: UIImage, parameters: ImageEditorParameters)? {
+        guard let originFullImage = originFullImage else { return nil }
+        let parameters = outputParameters()
+        guard let finalImage = await cropImage(originalImage: originFullImage, applyColorFilters: true) else { return nil }
+        return (finalImage, parameters)
     }
     
+    // MARK: - Filter previews
+    
+    /// Replaces the previews one by one. A newer call takes over from one that is still running.
     func loadFilterPreviews() async {
-        guard let originImage = originImage, let editImage = cropImage(originalImage: originImage, applyColorFilters: false) else { return }
-        await MainActor.run {
-            filteredImages.removeAll(keepingCapacity: true)
-        }
+        latestPreviewRun += 1
+        let run = latestPreviewRun
+        guard let originImage = originImage, let croppedImage = croppedCIImage(of: originImage, applyColorFilters: false) else { return }
         
-        let ciImage = CIImage(image: editImage)
+        // Previews are shown at 100 x 100 points, so 300 pixels are enough for every screen.
+        let croppedSize = croppedImage.extent.size
+        let previewScale = min(1, 300 / min(croppedSize.width, croppedSize.height))
+        let previewRect = CGRect(x: 0, y: 0,
+                                 width: (croppedSize.width * previewScale).rounded(.down),
+                                 height: (croppedSize.height * previewScale).rounded(.down))
         
+        var previews: [FilteredImage] = []
         for (id, filter) in filters.enumerated() {
-            filter.setValue(ciImage, forKey: kCIInputImageKey)
+            filter.setValue(croppedImage, forKey: kCIInputImageKey)
             guard let outputImage = filter.outputImage else { continue }
             
-            if let cgimg = context.createCGImage(outputImage, from: outputImage.extent) {
-                DispatchQueue.main.async { [weak self] in
-                    if self?.filteredImages.contains(where: { $0.id == id }) == false {
-                        let displayName = (filter.attributes[kCIAttributeFilterDisplayName] as? String) ?? "Unknown"
-                        self?.filteredImages.append(FilteredImage(id: id, image: UIImage(cgImage: cgimg), filter: filter, name: displayName))
-                    }
+            let previewImage = outputImage.transformed(by: CGAffineTransform(scaleX: previewScale, y: previewScale), highQualityDownsample: true)
+            let renderedImage = await renderer.render(previewImage, from: previewRect)
+            guard run == latestPreviewRun else { return }
+            guard let cgImage = renderedImage else { continue }
+            
+            let displayName = (filter.attributes[kCIAttributeFilterDisplayName] as? String) ?? "Unknown"
+            previews.append(FilteredImage(id: id, image: UIImage(cgImage: cgImage, scale: 1, orientation: originImage.imageOrientation), filter: filter, name: displayName))
+            filteredImages = previews + filteredImages.filter { $0.id > id }
+        }
+        filteredImages = previews
+    }
+    
+    // MARK: - Cropping
+    
+    func cropImage(originalImage: UIImage, applyColorFilters: Bool) async -> UIImage? {
+        guard let croppedImage = croppedCIImage(of: originalImage, applyColorFilters: applyColorFilters) else { return nil }
+        return await render(croppedImage, like: originalImage)
+    }
+    
+    /// The part of the rotated image that is inside the frame, with its origin at zero.
+    private func croppedCIImage(of image: UIImage, applyColorFilters: Bool) -> CIImage? {
+        guard frameSize.width > 0, frameSize.height > 0,
+              let originImage = originImage, var ciImage = CIImage(image: image)
+        else { return nil }
+        
+        let imageExtent = ciImage.extent
+        if applyColorFilters {
+            ciImage = colorEdited(ciImage, with: outputAttributes())
+        }
+        
+        // The frame is in points on the screen, the pan offset in points of originImage. Convert both to pixels of image.
+        // Compare the longer sides, because they lose the least when a thumbnail's size is rounded.
+        let extraScale = max(image.size.width, image.size.height) / max(originImage.size.width, originImage.size.height)
+        let zoomScale = initZoomScale * steadyZoomScale / extraScale
+        var framePixelSize = frameSize / zoomScale * image.scale
+        var panPixelOffset = (steadyPanOffset * extraScale * image.scale).rotatedVector(radians: rotatedAngle)
+        
+        // Core Image works on the pixels as they are stored, before the orientation is applied.
+        switch image.imageOrientation {
+        case .up: break
+        case .upMirrored: panPixelOffset = panPixelOffset.reverseWidth()
+        case .down: panPixelOffset = panPixelOffset.reverseWidthHeight()
+        case .downMirrored: panPixelOffset = panPixelOffset.reverseHeight()
+        case .left: panPixelOffset = panPixelOffset.rotatedVector(radians: Double.pi / 2)
+        case .leftMirrored: panPixelOffset = panPixelOffset.rotatedVector(radians: Double.pi / 2).reverseWidth()
+        case .right: panPixelOffset = panPixelOffset.rotatedVector(radians: -Double.pi / 2)
+        case .rightMirrored: panPixelOffset = panPixelOffset.rotatedVector(radians: -Double.pi / 2).reverseWidth()
+        @unknown default: break
+        }
+        switch image.imageOrientation {
+        case .left, .leftMirrored, .right, .rightMirrored:
+            framePixelSize = CGSize(width: framePixelSize.height, height: framePixelSize.width)
+        default: break
+        }
+        // Mirroring also turns the rotation around. Positive angles are counterclockwise in Core Image.
+        let isMirrored = [.upMirrored, .downMirrored, .leftMirrored, .rightMirrored].contains(image.imageOrientation)
+        let angle = isMirrored ? rotatedAngle : -rotatedAngle
+        
+        // Rotate around the center of the image, then move the frame's bottom left corner to zero.
+        // The y axis points up here, but down in panPixelOffset.
+        let cropSize = CGSize(width: max(1, framePixelSize.width.rounded()), height: max(1, framePixelSize.height.rounded()))
+        var transform = CGAffineTransform(translationX: -imageExtent.midX, y: -imageExtent.midY)
+            .concatenating(CGAffineTransform(rotationAngle: angle))
+            .concatenating(CGAffineTransform(translationX: cropSize.width / 2 + panPixelOffset.width, y: cropSize.height / 2 - panPixelOffset.height))
+        // Moving by whole pixels keeps an image that isn't rotated perfectly sharp.
+        transform.tx.round()
+        transform.ty.round()
+        
+        let croppedImage = ciImage.transformed(by: transform).cropped(to: CGRect(origin: .zero, size: cropSize))
+        return croppedImage.extent.isEmpty ? nil : croppedImage
+    }
+    
+    // MARK: - Color edits
+    
+    /// Updates targetImage in the background. While one image is being rendered, any number of further changes lead
+    /// to only one more, with the latest values, so rendering can't fall behind a slider.
+    func applyFiltersToTarget() {
+        targetIsOutdated = true
+        guard targetRenderTask == nil else { return }
+        targetRenderTask = Task {
+            while !Task.isCancelled, targetIsOutdated, let originImage = originImage, let originCIImage = originCIImage {
+                targetIsOutdated = false
+                let editedImage = await render(colorEdited(originCIImage, with: outputAttributes()), like: originImage)
+                if !Task.isCancelled, let editedImage = editedImage {
+                    targetImage = editedImage
                 }
+            }
+            // After cancelling, targetRenderTask can already be a newer task.
+            if !Task.isCancelled {
+                targetRenderTask = nil
             }
         }
     }
     
-    func cropImage(originalImage: UIImage, applyColorFilters: Bool) -> UIImage? {
-        guard frameSize != .zero, let alteredOriginalImage = applyColorFilters ? applyFilters(input: originalImage) : originalImage.rotate(radians: Float(rotatedAngle)),
-              let cgImg = alteredOriginalImage.cgImage
-        else { return nil }
-        
-//        print("alteredOriginalImage:\(alteredOriginalImage), orientation: \(originalImage.imageOrientation)")
-        
-        let fullWidth = alteredOriginalImage.size.width
-        let editingWidth = targetImage?.size.width ?? fullWidth
-        let extraScale = fullWidth / editingWidth
-        
-
-        let zoomScale = initZoomScale * steadyZoomScale / extraScale
-        let panOffsetBeforeRotation = steadyPanOffset * extraScale
-        let panOffset = panOffsetBeforeRotation.rotatedVector(radians: rotatedAngle)
-        
-        // adjust frame rect based on picture orientation
-        // (without color filters the image is redrawn upright, so don't use the orientation of originalImage)
-        let orientation = alteredOriginalImage.imageOrientation
-        let scaledFrameSize = frameSize / zoomScale
-        
-        var adjustedPanOffset: CGSize = panOffset
-        switch orientation {
-        case .up:
-//            print("orientation: up 5") // checked
-            break
-        case .upMirrored:
-//            print("orientation: upMirrored")
-            adjustedPanOffset = panOffset.reverseWidth()
-        case .down:
-//            print("orientation: down") // checked
-            adjustedPanOffset = panOffset.reverseWidthHeight()
-        case .downMirrored:
-//            print("orientation: downMirrored")
-            adjustedPanOffset = panOffset.reverseHeight()
-        case .left:
-//            print("orientation: left") // checked
-            adjustedPanOffset = panOffset.rotatedVector(radians: Double.pi / 2)
-        case .leftMirrored:
-//            print("orientation: leftMirrored")
-            adjustedPanOffset = panOffset.rotatedVector(radians: Double.pi / 2).reverseWidth()
-        case .right:
-//            print("orientation: right") // checked
-            adjustedPanOffset = panOffset.rotatedVector(radians: -Double.pi / 2)
-        case .rightMirrored:
-//            print("orientation: rightMirrored")
-            adjustedPanOffset = panOffset.rotatedVector(radians: -Double.pi / 2).reverseWidth()
-        @unknown default: break
-        }
-//        print("panOffset: \(panOffset), adjustedPanOffset: \(adjustedPanOffset)")
-        
-        var adjustedPicCenter = alteredOriginalImage.size.center
-        var adjustedFrameSize = scaledFrameSize
-        switch orientation {
-        case .up, .upMirrored, .down, .downMirrored: break
-        case .left, .leftMirrored, .right, .rightMirrored:
-            adjustedPicCenter = CGPoint(x: adjustedPicCenter.y, y: adjustedPicCenter.x)
-            adjustedFrameSize = CGSize(width: scaledFrameSize.height, height: scaledFrameSize.width)
-        @unknown default: break
-        }
-        
-        let frameCenter = adjustedPicCenter - adjustedPanOffset
-        let frameOrigin = frameCenter - (adjustedFrameSize / 2)
-        // sizes are in points, but CGImage is cropped in pixels
-        let pixelsPerPoint = alteredOriginalImage.scale
-        let cropRect = CGRect(origin: frameOrigin, size: adjustedFrameSize)
-            .applying(CGAffineTransform(scaleX: pixelsPerPoint, y: pixelsPerPoint))
-
-        guard let croppedImage = cgImg.cropping(to: cropRect) else { return nil }
-        
-        return UIImage(cgImage: croppedImage, scale: alteredOriginalImage.scale, orientation: alteredOriginalImage.imageOrientation)
+    private func cancelTargetRendering() {
+        targetRenderTask?.cancel()
+        targetRenderTask = nil
     }
     
-    func applyFiltersToTarget() {
-        guard let originImage = originImage else { return }
-        targetImage = applyFilters(input: originImage)
-    }
-    
-    func applyFilters(input: UIImage) -> UIImage? {
-        var ciImage = CIImage(image: input)
-
-        // apply rotation (positive angles are counterclockwise in Core Image)
-        // The pixels are rotated before imageOrientation is applied, and mirroring them turns the rotation around.
-        let isMirrored = [.upMirrored, .downMirrored, .leftMirrored, .rightMirrored].contains(input.imageOrientation)
-        ciImage = ciImage?.applyingFilter("CIAffineTransform",
-                                          parameters: [kCIInputTransformKey: CGAffineTransform(rotationAngle: isMirrored ? rotatedAngle : -rotatedAngle)])
+    private func colorEdited(_ image: CIImage, with attributes: ImageEditorParameters.Attributes) -> CIImage {
+        var editedImage = image
         
         // apply selected filter
-        if let selectedFilter = selectedFilter {
-            selectedFilter.setValue(ciImage, forKey: kCIInputImageKey)
-            ciImage = selectedFilter.outputImage ?? ciImage
+        if let filter = attributes.appliedFilter {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            editedImage = filter.outputImage ?? image
         }
         
-        // apply saturation brightness contrast
-        let calSaturation = EditOption.saturation.calculatedValue(percent: saturationPercent)
-        let calBrightness = EditOption.brightness.calculatedValue(percent: brightnessPercent)
-        let calContrast = EditOption.contrast.calculatedValue(percent: contrastPercent)
+        let calSaturation = EditOption.saturation.calculatedValue(percent: attributes.savedSaturationPercent)
+        let calBrightness = EditOption.brightness.calculatedValue(percent: attributes.savedBrightnessPercent)
+        let calContrast = EditOption.contrast.calculatedValue(percent: attributes.savedContrastPercent)
+        let calWarmth = EditOption.warmth.calculatedValue(percent: attributes.savedWarmthPercent)
+        let calSharpen = EditOption.sharpen.calculatedValue(percent: attributes.savedSharpenPercent)
         
-        ciImage = ciImage?.applyingFilter("CIColorControls",
-                               parameters: [kCIInputContrastKey: calContrast, // default: 1.0
-                                          kCIInputSaturationKey: calSaturation, // default: 1.0
-                                          kCIInputBrightnessKey: calBrightness]) // default: 0.0
+        editedImage = editedImage
+            // apply saturation brightness contrast
+            .applyingFilter("CIColorControls",
+                            parameters: [kCIInputContrastKey: calContrast, // default: 1.0
+                                       kCIInputSaturationKey: calSaturation, // default: 1.0
+                                       kCIInputBrightnessKey: calBrightness]) // default: 0.0
+            // apply temperature filter
+            .applyingFilter("CITemperatureAndTint", parameters: ["inputNeutral": CIVector(x: calWarmth, y: 0)])
+            // apply Sharpness filter
+            .applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: calSharpen])
+            // some filters, such as blurs, make the image larger
+            .cropped(to: image.extent)
         
-        // apply temperature filter
-        let calWarmth = EditOption.warmth.calculatedValue(percent: warmthPercent)
-        ciImage = ciImage?.applyingFilter("CITemperatureAndTint", parameters: ["inputNeutral": CIVector(x: calWarmth, y: 0)])
-        
-        // apply Sharpness filter
-        let calSharpen = EditOption.sharpen.calculatedValue(percent: sharpenPercent)
-        ciImage = ciImage?.applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: calSharpen])
-        
-        guard let outputImage = ciImage else { return nil }
-        if let cgimg = context.createCGImage(outputImage, from: outputImage.extent) {
-            return UIImage(cgImage: cgimg, scale: input.scale, orientation: input.imageOrientation)
+        // Others make it smaller. Fill it up, so that it always covers the same area as the original.
+        if editedImage.extent != image.extent {
+            editedImage = editedImage.composited(over: CIImage(color: .clear).cropped(to: image.extent))
         }
-        return nil
+        return editedImage
+    }
+    
+    private func render(_ image: CIImage, like original: UIImage) async -> UIImage? {
+        guard let cgImage = await renderer.render(image, from: image.extent) else { return nil }
+        return UIImage(cgImage: cgImage, scale: original.scale, orientation: original.imageOrientation)
     }
 }

@@ -25,7 +25,9 @@ public class CZVividFilter: CIFilter {
     public override var outputImage: CIImage? {
         guard let inputImage = inputImage else { return nil }
         
+        // Without clamping, the blur would make the edges transparent
         let finalImage = inputImage
+            .clampedToExtent()
             .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 0.1]) // default: 0.0
             .applyingFilter("CIColorControls",
                             parameters: [kCIInputContrastKey: 1.05, // default: 1.0
@@ -33,6 +35,7 @@ public class CZVividFilter: CIFilter {
                                        kCIInputBrightnessKey: 0.01]) // default: 0.0
             .applyingFilter("CITemperatureAndTint", parameters: ["inputNeutral": CIVector(x: 6800, y: 0)]) // default: 6500
             .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 0.4]) // default: 0.0
+            .cropped(to: inputImage.extent)
         
         return finalImage
     }

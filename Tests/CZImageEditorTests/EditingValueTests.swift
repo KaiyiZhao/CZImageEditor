@@ -63,6 +63,14 @@ final class CustomFilterTests: XCTestCase {
         }
     }
 
+    func testFiltersKeepTheSizeOfTheImage() {
+        let image = CIImage(color: .red).cropped(to: CGRect(x: 0, y: 0, width: 10, height: 10))
+        for (filter, name) in filters {
+            filter.setValue(image, forKey: kCIInputImageKey)
+            XCTAssertEqual(filter.outputImage?.extent, image.extent, name)
+        }
+    }
+
     func testFiltersAreAvailableByNameOnceRegistered() {
         CustomFiltersVendor.registerFilters()
         XCTAssertTrue(CIFilter(name: "CZOriginal") is CZOriginalFilter)

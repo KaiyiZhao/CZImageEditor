@@ -110,6 +110,8 @@ public struct CZImageEditor: View {
     // show original image to compare
     @State private var showOriginalImage = false
     
+    // the full size image is being rendered
+    @State private var confirmTask: Task<Void, Never>? = nil
     @State private var showConfirmFailure = false
     
     public var body: some View {
@@ -122,9 +124,11 @@ public struct CZImageEditor: View {
                     
                     bottomPanel(geo: geo)
                 }
+                .allowsHitTesting(confirmTask == nil)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
                         TextButton(text: "Cancel", color: .white, localizationPrefix: localizationPrefix) {
+                            stopConfirming()
                             dismiss()
                         }
                     }
@@ -158,6 +162,8 @@ public struct CZImageEditor: View {
                                   filters: filters,
                                   thumbnailMaxSize: thumbnailMaxSize)
         }
+        .interactiveDismissDisabled(confirmTask != nil)
+        .onDisappear(perform: stopConfirming)
     }
 }
 
@@ -188,6 +194,7 @@ extension CZImageEditor {
     
     private var showingImage: some View {
         Image(uiImage: vm.targetImage ?? UIColor.clear.uiImage())
+            .rotationEffect(Angle(degrees: vm.rotatedDegrees))
             .scaleEffect(zoomScale)
             .offset(panOffset)
             .opacity(showOriginalImage ? 0 : 1)
@@ -331,7 +338,9 @@ extension CZImageEditor {
     
     @ViewBuilder
     private var toolbarRightButton: some View {
-        if changesWereMade && !changesWereMadeThisTime {
+        if confirmTask != nil {
+            ProgressView()
+        } else if changesWereMade && !changesWereMadeThisTime {
             TextButton(text: "Revert", color: .red, localizationPrefix: localizationPrefix) {
                 vm.revertChanges()
                 Task {
@@ -340,16 +349,32 @@ extension CZImageEditor {
             }
         } else {
             TextButton(text: "Confirm", color: .white, localizationPrefix: localizationPrefix) {
-                guard let result = vm.confirmedResult() else {
-                    showConfirmFailure = true
-                    return
-                }
-                image = result.image
-                parameters = result.parameters
-                actionWhenConfirm?()
-                dismiss()
+                confirm()
             }
             .disabled(vm.originImage == nil)
+        }
+    }
+    
+    private func stopConfirming() {
+        confirmTask?.cancel()
+        confirmTask = nil
+    }
+    
+    private func confirm() {
+        guard confirmTask == nil else { return }
+        confirmTask = Task { @MainActor in
+            let result = await vm.confirmedResult()
+            // The user cancelled, so leave the app's image alone
+            if Task.isCancelled { return }
+            confirmTask = nil
+            guard let result = result else {
+                showConfirmFailure = true
+                return
+            }
+            image = result.image
+            parameters = result.parameters
+            actionWhenConfirm?()
+            dismiss()
         }
     }
     
@@ -472,6 +497,7 @@ extension CZImageEditor {
         switch option {
         case .rotation:
             vm.rotationPercent = (value + 180)/360
+            return // the view rotates the image, its colors stay the same
         case .brightness:
             vm.brightnessPercent = (value + 100)/200
         case .contrast:
