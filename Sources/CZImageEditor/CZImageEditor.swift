@@ -110,6 +110,8 @@ public struct CZImageEditor: View {
     // show original image to compare
     @State private var showOriginalImage = false
     
+    @State private var showConfirmFailure = false
+    
     public var body: some View {
         NavigationView {
             GeometryReader { geo in
@@ -147,6 +149,9 @@ public struct CZImageEditor: View {
         }
         .navigationViewStyle(.stack)
         .preferredColorScheme(.dark)
+        .alert(localizedText("Could not apply the changes"), isPresented: $showConfirmFailure) {
+            Button(localizedText("OK"), role: .cancel) { }
+        }
         .task {
             await vm.initializeVM(fullImage: parameters.fullOriginalImage ?? image,
                                   parameters: parameters,
@@ -165,8 +170,14 @@ struct ImageEditor_Previews: PreviewProvider {
 
 extension CZImageEditor {
     
+    /// Falls back to the plain text, because apps that localized an earlier version don't have newer strings yet.
+    private func localizedText(_ text: String) -> String {
+        Bundle.main.localizedString(forKey: localizationPrefix + text, value: text, table: nil)
+    }
+    
     // MARK: - showing picture
     private func refreshLayoutAndPreviews() {
+        vm.frameSize = frameSize // onChange may not have run yet, and previews need it
         if parameters.attributes.steadyPanOffset == .zero && parameters.attributes.steadyZoomScale == 1 {
             zoomToFillFrame()
         }
@@ -239,8 +250,7 @@ extension CZImageEditor {
                 .clipped()
         }
         .onTapGesture {
-            vm.selectedFilter = filteredImage.filter
-            vm.applyFiltersToTarget()
+            vm.selectFilter(filteredImage.filter)
         }
     }
     
@@ -324,24 +334,23 @@ extension CZImageEditor {
     private var toolbarRightButton: some View {
         if changesWereMade && !changesWereMadeThisTime {
             TextButton(text: "Revert", color: .red, localizationPrefix: localizationPrefix) {
-                vm.loadAttributes(attributes: .init())
-                vm.targetImage = vm.originImage
+                vm.revertChanges()
                 Task {
                     await vm.loadFilterPreviews()
                 }
-                parameters = .init(fullOriginalImage: vm.originFullImage, attributes: .init())
             }
         } else {
             TextButton(text: "Confirm", color: .white, localizationPrefix: localizationPrefix) {
-                if let originFullImage = vm.originFullImage,
-                   let finalImage = vm.cropImage(originalImage: originFullImage, applyColorFilters: true) {
-                    image = finalImage
-                    parameters = vm.outputParameters()
-//                    print(parameters)
+                guard let result = vm.confirmedResult() else {
+                    showConfirmFailure = true
+                    return
                 }
+                image = result.image
+                parameters = result.parameters
                 actionWhenConfirm?()
                 dismiss()
             }
+            .disabled(vm.originImage == nil)
         }
     }
     

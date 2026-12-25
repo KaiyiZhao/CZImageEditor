@@ -50,19 +50,23 @@ class CZImageEditorViewModel: ObservableObject {
         let imageSize = fullImage.size
         let targetSize = imageSize * CGSize(width: thumbnailMaxSize, height: thumbnailMaxSize).minRatio(with: imageSize)
         
-        let editingImage = max(fullImage.size.width, fullImage.size.height) > thumbnailMaxSize ? await fullImage.byPreparingThumbnail(ofSize: targetSize) : fullImage
-        await MainActor.run {
+        var editingImage = fullImage
+        if max(imageSize.width, imageSize.height) > thumbnailMaxSize, let thumbnail = await fullImage.byPreparingThumbnail(ofSize: targetSize) {
+            editingImage = thumbnail
+        }
+        await MainActor.run { [editingImage] in
+            // Publishing originImage makes the view load the filter previews, so set what they need first.
+            self.filters = filters
+            originFullImage = fullImage
             originImage = editingImage
             targetImage = editingImage
             loadAttributes(attributes: parameters.attributes)
             applyFiltersToTarget()
         }
-        self.filters = filters
-        originFullImage = fullImage
     }
     
     func loadAttributes(attributes: ImageEditorParameters.Attributes) {
-        selectedFilter = attributes.appliedFilter
+        setSelectedFilter(attributes.appliedFilter)
         steadyPanOffset = attributes.steadyPanOffset
         steadyZoomScale = attributes.steadyZoomScale
         rotationPercent = attributes.savedRotationPercent
@@ -81,6 +85,30 @@ class CZImageEditorViewModel: ObservableObject {
         ImageEditorParameters(fullOriginalImage: originFullImage, attributes: outputAttributes())
     }
     
+    func selectFilter(_ filter: CIFilter) {
+        setSelectedFilter(filter)
+        applyFiltersToTarget()
+    }
+    
+    private func setSelectedFilter(_ filter: CIFilter?) {
+        // The original filter doesn't change the image, so it is the same as having no filter.
+        selectedFilter = filter is CZOriginalFilter ? nil : filter
+    }
+    
+    /// Shows the original image again. Nothing is saved until the user confirms.
+    func revertChanges() {
+        loadAttributes(attributes: .init())
+        targetImage = originImage
+    }
+    
+    /// The edited image in full size with the parameters that produced it, or nil if it can't be created.
+    func confirmedResult() -> (image: UIImage, parameters: ImageEditorParameters)? {
+        guard let originFullImage = originFullImage,
+              let finalImage = cropImage(originalImage: originFullImage, applyColorFilters: true)
+        else { return nil }
+        return (finalImage, outputParameters())
+    }
+    
     func loadFilterPreviews() async {
         guard let originImage = originImage, let editImage = cropImage(originalImage: originImage, applyColorFilters: false) else { return }
         await MainActor.run {
@@ -91,7 +119,7 @@ class CZImageEditorViewModel: ObservableObject {
         
         for (id, filter) in filters.enumerated() {
             filter.setValue(ciImage, forKey: kCIInputImageKey)
-            guard let outputImage = filter.outputImage else { return }
+            guard let outputImage = filter.outputImage else { continue }
             
             if let cgimg = context.createCGImage(outputImage, from: outputImage.extent) {
                 DispatchQueue.main.async { [weak self] in
@@ -121,10 +149,12 @@ class CZImageEditorViewModel: ObservableObject {
         let panOffset = panOffsetBeforeRotation.rotatedVector(radians: rotatedAngle)
         
         // adjust frame rect based on picture orientation
+        // (without color filters the image is redrawn upright, so don't use the orientation of originalImage)
+        let orientation = alteredOriginalImage.imageOrientation
         let scaledFrameSize = frameSize / zoomScale
         
         var adjustedPanOffset: CGSize = panOffset
-        switch originalImage.imageOrientation {
+        switch orientation {
         case .up:
 //            print("orientation: up 5") // checked
             break
@@ -155,7 +185,7 @@ class CZImageEditorViewModel: ObservableObject {
         
         var adjustedPicCenter = alteredOriginalImage.size.center
         var adjustedFrameSize = scaledFrameSize
-        switch originalImage.imageOrientation {
+        switch orientation {
         case .up, .upMirrored, .down, .downMirrored: break
         case .left, .leftMirrored, .right, .rightMirrored:
             adjustedPicCenter = CGPoint(x: adjustedPicCenter.y, y: adjustedPicCenter.x)
@@ -165,7 +195,10 @@ class CZImageEditorViewModel: ObservableObject {
         
         let frameCenter = adjustedPicCenter - adjustedPanOffset
         let frameOrigin = frameCenter - (adjustedFrameSize / 2)
+        // sizes are in points, but CGImage is cropped in pixels
+        let pixelsPerPoint = alteredOriginalImage.scale
         let cropRect = CGRect(origin: frameOrigin, size: adjustedFrameSize)
+            .applying(CGAffineTransform(scaleX: pixelsPerPoint, y: pixelsPerPoint))
 
         guard let croppedImage = cgImg.cropping(to: cropRect) else { return nil }
         
