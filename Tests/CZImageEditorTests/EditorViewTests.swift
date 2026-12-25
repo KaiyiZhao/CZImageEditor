@@ -61,15 +61,19 @@ final class EditorViewTests: XCTestCase {
             let confirmed = await vm.confirmedResult()
             let saved = try XCTUnwrap(confirmed).image
 
+            let shownColors = try ColorMap(shown), savedColors = try ColorMap(saved)
+            let margin: CGFloat = 0.03 // at least 2 pixels of the saved image
             var comparedColors: Set<QuadrantColor> = []
-            for x in stride(from: 0.05, to: 1, by: 0.1) {
-                for y in stride(from: 0.05, to: 1, by: 0.1) {
-                    let shownColor = try shown.color(atX: x, y: y)
-                    let savedColor = try saved.color(atX: x, y: y)
-                    // Colors blend where two quadrants meet.
-                    if shownColor == .other || savedColor == .other { continue }
-                    XCTAssertEqual(shownColor, savedColor, "at \(x), \(y), orientation \(photo.imageOrientation.rawValue)")
-                    comparedColors.insert(shownColor)
+            for x in stride(from: 0.04, to: 0.97, by: 0.025) as StrideTo<CGFloat> {
+                for y in stride(from: 0.04, to: 0.97, by: 0.025) as StrideTo<CGFloat> {
+                    // Both images are rounded to whole pixels, so skip points next to the edge of a quadrant.
+                    let color = savedColors.color(atX: x, y: y)
+                    let isInsideQuadrant = [(-margin, -margin), (-margin, margin), (margin, -margin), (margin, margin)]
+                        .allSatisfy { savedColors.color(atX: x + $0.0, y: y + $0.1) == color }
+                    guard isInsideQuadrant else { continue }
+                    XCTAssertEqual(shownColors.color(atX: x, y: y), color,
+                                   "at \(x), \(y), orientation \(photo.imageOrientation.rawValue)")
+                    comparedColors.insert(color)
                 }
             }
             XCTAssertEqual(comparedColors, [.red, .green, .blue, .yellow])
