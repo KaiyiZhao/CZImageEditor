@@ -289,10 +289,9 @@ extension CZImageEditor {
                     .onTapGesture {
                         editingValue = optionDisplayValue(option: option)
                         savedEditingValue = editingValue
-                        if option == .rotation {
-                            savedEditPanOffset = vm.steadyPanOffset
-                            savedEditZoomScale = vm.steadyZoomScale
-                        }
+                        // Cancel restores these for every option, so always save them
+                        savedEditPanOffset = vm.steadyPanOffset
+                        savedEditZoomScale = vm.steadyZoomScale
                         withAnimation(selectAnimation) {
                             selectedEditOption = option
                         }
