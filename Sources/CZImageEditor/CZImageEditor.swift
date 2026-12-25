@@ -110,6 +110,10 @@ public struct CZImageEditor: View {
     // show original image to compare
     @State private var showOriginalImage = false
     
+    // the full size image is being rendered
+    @State private var confirmTask: Task<Void, Never>? = nil
+    @State private var showConfirmFailure = false
+    
     public var body: some View {
         NavigationView {
             GeometryReader { geo in
@@ -120,9 +124,11 @@ public struct CZImageEditor: View {
                     
                     bottomPanel(geo: geo)
                 }
+                .allowsHitTesting(confirmTask == nil)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarLeading) {
                         TextButton(text: "Cancel", color: .white, localizationPrefix: localizationPrefix) {
+                            stopConfirming()
                             dismiss()
                         }
                     }
@@ -147,12 +153,17 @@ public struct CZImageEditor: View {
         }
         .navigationViewStyle(.stack)
         .preferredColorScheme(.dark)
+        .alert(localizedText("Could not apply the changes"), isPresented: $showConfirmFailure) {
+            Button(localizedText("OK"), role: .cancel) { }
+        }
         .task {
             await vm.initializeVM(fullImage: parameters.fullOriginalImage ?? image,
                                   parameters: parameters,
                                   filters: filters,
                                   thumbnailMaxSize: thumbnailMaxSize)
         }
+        .interactiveDismissDisabled(confirmTask != nil)
+        .onDisappear(perform: stopConfirming)
     }
 }
 
@@ -165,8 +176,14 @@ struct ImageEditor_Previews: PreviewProvider {
 
 extension CZImageEditor {
     
+    /// Falls back to the plain text, because apps that localized an earlier version don't have newer strings yet.
+    private func localizedText(_ text: String) -> String {
+        Bundle.main.localizedString(forKey: localizationPrefix + text, value: text, table: nil)
+    }
+    
     // MARK: - showing picture
     private func refreshLayoutAndPreviews() {
+        vm.frameSize = frameSize // onChange may not have run yet, and previews need it
         if parameters.attributes.steadyPanOffset == .zero && parameters.attributes.steadyZoomScale == 1 {
             zoomToFillFrame()
         }
@@ -176,9 +193,10 @@ extension CZImageEditor {
     }
     
     private var showingImage: some View {
-        Image(uiImage: vm.targetImage ?? UIColor.clear.uiImage())
-            .scaleEffect(zoomScale)
-            .offset(panOffset)
+        PictureView(image: vm.targetImage ?? UIColor.clear.uiImage(),
+                    rotation: Angle(degrees: vm.rotatedDegrees),
+                    zoomScale: zoomScale,
+                    offset: panOffset)
             .opacity(showOriginalImage ? 0 : 1)
             .onAppear(perform: refreshLayoutAndPreviews)
     }
@@ -239,8 +257,7 @@ extension CZImageEditor {
                 .clipped()
         }
         .onTapGesture {
-            vm.selectedFilter = filteredImage.filter
-            vm.applyFiltersToTarget()
+            vm.selectFilter(filteredImage.filter)
         }
     }
     
@@ -279,10 +296,9 @@ extension CZImageEditor {
                     .onTapGesture {
                         editingValue = optionDisplayValue(option: option)
                         savedEditingValue = editingValue
-                        if option == .rotation {
-                            savedEditPanOffset = vm.steadyPanOffset
-                            savedEditZoomScale = vm.steadyZoomScale
-                        }
+                        // Cancel restores these for every option, so always save them
+                        savedEditPanOffset = vm.steadyPanOffset
+                        savedEditZoomScale = vm.steadyZoomScale
                         withAnimation(selectAnimation) {
                             selectedEditOption = option
                         }
@@ -322,26 +338,43 @@ extension CZImageEditor {
     
     @ViewBuilder
     private var toolbarRightButton: some View {
-        if changesWereMade && !changesWereMadeThisTime {
+        if confirmTask != nil {
+            ProgressView()
+        } else if changesWereMade && !changesWereMadeThisTime {
             TextButton(text: "Revert", color: .red, localizationPrefix: localizationPrefix) {
-                vm.loadAttributes(attributes: .init())
-                vm.targetImage = vm.originImage
+                vm.revertChanges()
                 Task {
                     await vm.loadFilterPreviews()
                 }
-                parameters = .init(fullOriginalImage: vm.originFullImage, attributes: .init())
             }
         } else {
             TextButton(text: "Confirm", color: .white, localizationPrefix: localizationPrefix) {
-                if let originFullImage = vm.originFullImage,
-                   let finalImage = vm.cropImage(originalImage: originFullImage, applyColorFilters: true) {
-                    image = finalImage
-                    parameters = vm.outputParameters()
-//                    print(parameters)
-                }
-                actionWhenConfirm?()
-                dismiss()
+                confirm()
             }
+            .disabled(vm.originImage == nil)
+        }
+    }
+    
+    private func stopConfirming() {
+        confirmTask?.cancel()
+        confirmTask = nil
+    }
+    
+    private func confirm() {
+        guard confirmTask == nil else { return }
+        confirmTask = Task { @MainActor in
+            let result = await vm.confirmedResult()
+            // The user cancelled, so leave the app's image alone
+            if Task.isCancelled { return }
+            confirmTask = nil
+            guard let result = result else {
+                showConfirmFailure = true
+                return
+            }
+            image = result.image
+            parameters = result.parameters
+            actionWhenConfirm?()
+            dismiss()
         }
     }
     
@@ -464,6 +497,7 @@ extension CZImageEditor {
         switch option {
         case .rotation:
             vm.rotationPercent = (value + 180)/360
+            return // the view rotates the image, its colors stay the same
         case .brightness:
             vm.brightnessPercent = (value + 100)/200
         case .contrast:

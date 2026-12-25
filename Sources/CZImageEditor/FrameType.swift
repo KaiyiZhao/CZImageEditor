@@ -15,6 +15,9 @@ public enum FrameType {
     case circle
     
     func frameSize(imageSize: CGSize, campusSize: CGSize) -> CGSize {
+        // There is no frame until the image is loaded and the layout is known
+        guard imageSize.width > 0, imageSize.height > 0, campusSize.width > 0, campusSize.height > 0 else { return .zero }
+        
         switch self {
         case .origin:
             let imageCampusRatio = imageSize.maxRatio(with: campusSize)

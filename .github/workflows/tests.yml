@@ -1,0 +1,80 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # Branches in this repository are covered by `push`; only forks need `pull_request`.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Xcode 16
+            runner: macos-15
+          - name: Xcode 27
+            runner: xcode-27
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      # Device names and OS versions change with every runner image, so pick the
+      # newest iPhone simulator that the selected Xcode's SDK supports.
+      - name: Choose a simulator
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json, re, subprocess, sys
+
+          def run(*args):
+              return subprocess.check_output(args, text=True)
+
+          def version(text):
+              return tuple(int(part) for part in re.findall(r"\d+", text))[:2]
+
+          sdk = version(run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"))
+          devices = json.loads(run("xcrun", "simctl", "list", "devices", "available", "-j"))["devices"]
+          candidates = [
+              (version(runtime.rsplit("iOS-", 1)[1]), device["name"], device["udid"])
+              for runtime, entries in devices.items() if "SimRuntime.iOS-" in runtime
+              for device in entries if device["name"].startswith("iPhone")
+          ]
+          candidates = [c for c in candidates if c[0] <= sdk]
+          # Prefer a regular iPhone over the foldable, whose simulator is a separate runtime.
+          candidates = [c for c in candidates if "Duo" not in c[1]] or candidates
+          if not candidates:
+              sys.exit(f"No iPhone simulator for SDK {sdk}")
+          os_version, name, udid = max(candidates)
+          print(f"Using {name}, iOS {os_version}", file=sys.stderr)
+          print(f"SIMULATOR_ID={udid}")
+          PY
+
+      - name: Build and test
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -scheme CZImageEditor \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_ID" \
+            CODE_SIGNING_ALLOWED=NO | tee xcodebuild.log
+
+      # Put compile errors and failed assertions on the check itself. GitHub shows
+      # only the first few annotations, so the summary has the longer list.
+      - name: Summarize failures
+        if: failure()
+        run: |
+          grep "error:" xcodebuild.log | sort -u > failures.txt || true
+          head -10 failures.txt | sed 's/^/::error::/'
+          { echo '```'; head -100 failures.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
