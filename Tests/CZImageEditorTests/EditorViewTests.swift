@@ -16,14 +16,6 @@ private final class SpyFilter: CIFilter {
 
 @MainActor
 final class EditorViewTests: XCTestCase {
-    private func show(_ editor: CZImageEditor) -> UIWindow {
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
-        window.rootViewController = UIHostingController(rootView: editor)
-        window.isHidden = false
-        window.layoutIfNeeded()
-        return window
-    }
-
     /// Shows the whole editor in a window and waits until it has loaded its image and filter previews.
     func testEditorLoadsWithEveryFrame() async throws {
         let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
@@ -33,7 +25,10 @@ final class EditorViewTests: XCTestCase {
             let parameters = ImageEditorParameters(attributes: .init(appliedFilter: savedFilter))
             let editor = CZImageEditor(image: .constant(image), parameters: .constant(parameters), frame: frame,
                                        filters: [previewedFilter])
-            let window = show(editor)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            window.rootViewController = UIHostingController(rootView: editor)
+            window.isHidden = false
+            window.layoutIfNeeded()
             for _ in 0..<200 where !(savedFilter.wasUsed && previewedFilter.wasUsed) {
                 try await Task.sleep(nanoseconds: 50_000_000)
             }
@@ -43,62 +38,41 @@ final class EditorViewTests: XCTestCase {
         }
     }
 
-    /// The view model leaves the rotation to the view, so check what is on the screen.
-    func testPictureIsShownRotated() async throws {
-        let image = TestImages.quadrants(size: CGSize(width: 400, height: 200))
-        let parameters = ImageEditorParameters(attributes: .init(savedRotationPercent: 0.75)) // 90 degrees clockwise
-        let window = show(CZImageEditor(image: .constant(image), parameters: .constant(parameters), frame: .square, filters: []))
-        defer { window.isHidden = true }
+    /// The view rotates the picture on screen and Core Image rotates the saved one, so compare the two.
+    func testShownPictureMatchesTheSavedOne() async throws {
+        guard #available(iOS 16, *) else { throw XCTSkip("ImageRenderer needs iOS 16") }
+        for photo in try TestImages.photosInEveryOrientation() {
+            let vm = CZImageEditorViewModel()
+            vm.frameSize = CGSize(width: 200, height: 200)
+            let attributes = ImageEditorParameters.Attributes(steadyPanOffset: CGSize(width: 20, height: 10),
+                                                              steadyZoomScale: 2.5,
+                                                              savedRotationPercent: 0.5 + 30.0 / 360) // 30 degrees
+            await vm.initializeVM(fullImage: photo, parameters: ImageEditorParameters(attributes: attributes),
+                                  filters: [], thumbnailMaxSize: 1600)
 
-        var centers: [QuadrantColor: CGPoint] = [:]
-        for _ in 0..<100 where centers.count < 4 {
-            try await Task.sleep(nanoseconds: 100_000_000)
-            centers = colorCenters(in: window)
-        }
-        let red = try XCTUnwrap(centers[.red], "Only found \(centers)")
-        let green = try XCTUnwrap(centers[.green], "Only found \(centers)")
-        let blue = try XCTUnwrap(centers[.blue], "Only found \(centers)")
-        let yellow = try XCTUnwrap(centers[.yellow], "Only found \(centers)")
+            let zoomScale = vm.initZoomScale * vm.steadyZoomScale
+            let picture = PictureView(image: try XCTUnwrap(vm.targetImage),
+                                      rotation: Angle(degrees: vm.rotatedDegrees),
+                                      zoomScale: zoomScale,
+                                      offset: (vm.steadyPanOffset * zoomScale).rotatedVector(radians: vm.rotatedAngle))
+            let framed = Color.clear.overlay { picture }.frame(width: 200, height: 200).clipped()
+            let shown = try XCTUnwrap(ImageRenderer(content: framed).uiImage)
+            assertSize(shown.size, CGSize(width: 200, height: 200))
+            let confirmed = await vm.confirmedResult()
+            let saved = try XCTUnwrap(confirmed).image
 
-        // blue | red over yellow | green
-        XCTAssertLessThan(blue.x, red.x)
-        XCTAssertLessThan(yellow.x, green.x)
-        XCTAssertLessThan(blue.y, yellow.y)
-        XCTAssertLessThan(red.y, green.y)
-    }
-
-    /// The middle of the area that each color of the test image covers. Ignores small areas, such as red text.
-    private func colorCenters(in window: UIWindow) -> [QuadrantColor: CGPoint] {
-        let width = Int(window.bounds.width), height = Int(window.bounds.height)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.preferredRange = .standard
-        let snapshot = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
-            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
-        }
-
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        pixels.withUnsafeMutableBytes { buffer in
-            guard let cgImage = snapshot.cgImage,
-                  let context = CGContext(data: buffer.baseAddress, width: width, height: height,
-                                          bitsPerComponent: 8, bytesPerRow: width * 4,
-                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return }
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-        }
-
-        var sums: [QuadrantColor: (x: Int, y: Int, count: Int)] = [:]
-        for y in 0..<height {
-            for x in 0..<width {
-                let i = (y * width + x) * 4
-                let color = QuadrantColor(red: pixels[i], green: pixels[i + 1], blue: pixels[i + 2])
-                guard color != .other else { continue }
-                let sum = sums[color, default: (0, 0, 0)]
-                sums[color] = (sum.x + x, sum.y + y, sum.count + 1)
+            var comparedColors: Set<QuadrantColor> = []
+            for x in stride(from: 0.05, to: 1, by: 0.1) {
+                for y in stride(from: 0.05, to: 1, by: 0.1) {
+                    let shownColor = try shown.color(atX: x, y: y)
+                    let savedColor = try saved.color(atX: x, y: y)
+                    // Colors blend where two quadrants meet.
+                    if shownColor == .other || savedColor == .other { continue }
+                    XCTAssertEqual(shownColor, savedColor, "at \(x), \(y), orientation \(photo.imageOrientation.rawValue)")
+                    comparedColors.insert(shownColor)
+                }
             }
+            XCTAssertEqual(comparedColors, [.red, .green, .blue, .yellow])
         }
-        return sums.filter { $0.value.count > 1000 }
-            .mapValues { CGPoint(x: $0.x / $0.count, y: $0.y / $0.count) }
     }
 }

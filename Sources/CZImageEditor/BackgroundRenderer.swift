@@ -3,7 +3,7 @@
 //  CZImageEditor
 //
 
-import CoreImage
+@preconcurrency import CoreImage
 
 /// Renders images one after another without blocking the main thread.
 ///

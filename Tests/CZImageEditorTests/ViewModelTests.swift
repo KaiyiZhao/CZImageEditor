@@ -163,20 +163,8 @@ final class ViewModelTests: XCTestCase {
         try assertCorners(of: cropped, topLeft: .blue, topRight: .red, bottomLeft: .blue, bottomRight: .red)
     }
 
-    /// The same 400 x 200 pixels on screen for every way a photo can be stored.
-    private func photosInEveryOrientation() throws -> [UIImage] {
-        let orientations: [UIImage.Orientation] = [.up, .upMirrored, .down, .downMirrored,
-                                                   .left, .leftMirrored, .right, .rightMirrored]
-        return try orientations.map { orientation in
-            let isSideways = [.left, .leftMirrored, .right, .rightMirrored].contains(orientation)
-            let storedSize = isSideways ? CGSize(width: 200, height: 400) : CGSize(width: 400, height: 200)
-            let stored = try XCTUnwrap(TestImages.quadrants(size: storedSize).cgImage)
-            return UIImage(cgImage: stored, scale: 1, orientation: orientation)
-        }
-    }
-
     func testRotationIsClockwiseInEveryOrientation() async throws {
-        for image in try photosInEveryOrientation() {
+        for image in try TestImages.photosInEveryOrientation() {
             let vm = await makeViewModel(image: image,
                                          attributes: .init(steadyPanOffset: CGSize(width: 100, height: 0),
                                                            savedRotationPercent: 0.75)) // 90 degrees
@@ -194,7 +182,7 @@ final class ViewModelTests: XCTestCase {
     }
 
     func testCropFollowsPanInEveryOrientation() async throws {
-        for image in try photosInEveryOrientation() {
+        for image in try TestImages.photosInEveryOrientation() {
             let vm = await makeViewModel(image: image,
                                          attributes: .init(steadyPanOffset: CGSize(width: 100, height: 0)))
             let cropped = try await crop(image, with: vm, applyColorFilters: true)
@@ -351,7 +339,7 @@ final class ViewModelTests: XCTestCase {
     }
 
     func testFilterPreviewsAreUpright() async throws {
-        for image in try photosInEveryOrientation() {
+        for image in try TestImages.photosInEveryOrientation() {
             let vm = await makeViewModel(image: image, frameSize: CGSize(width: 100, height: 50),
                                          filters: [CZOriginalFilter()])
             await vm.loadFilterPreviews()

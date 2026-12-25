@@ -4,17 +4,6 @@ import XCTest
 /// The colors used to tell the four quadrants of a test image apart.
 enum QuadrantColor: Equatable {
     case red, green, blue, yellow, other
-
-    /// Filters shift colors slightly, so this only looks at which channels dominate.
-    init(red: UInt8, green: UInt8, blue: UInt8) {
-        switch (red > 170, green > 170, blue > 170) {
-        case (true, false, false): self = .red
-        case (false, true, false): self = .green
-        case (false, false, true): self = .blue
-        case (true, true, false): self = .yellow
-        default: self = .other
-        }
-    }
 }
 
 enum TestImages {
@@ -36,6 +25,18 @@ enum TestImages {
                 color.setFill()
                 context.fill(CGRect(origin: origin, size: half))
             }
+        }
+    }
+
+    /// Photos that are all shown at 400 x 200, one for every way a photo can be stored.
+    static func photosInEveryOrientation() throws -> [UIImage] {
+        let orientations: [UIImage.Orientation] = [.up, .upMirrored, .down, .downMirrored,
+                                                   .left, .leftMirrored, .right, .rightMirrored]
+        return try orientations.map { orientation in
+            let isSideways = [.left, .leftMirrored, .right, .rightMirrored].contains(orientation)
+            let storedSize = isSideways ? CGSize(width: 200, height: 400) : CGSize(width: 400, height: 200)
+            let stored = try XCTUnwrap(quadrants(size: storedSize).cgImage)
+            return UIImage(cgImage: stored, scale: 1, orientation: orientation)
         }
     }
 }
@@ -68,7 +69,14 @@ extension UIImage {
         }
         XCTAssertTrue(drawn, "Could not read a pixel")
 
-        return QuadrantColor(red: pixel[0], green: pixel[1], blue: pixel[2])
+        // Filters shift colors slightly, so only look at which channels dominate.
+        switch (pixel[0] > 170, pixel[1] > 170, pixel[2] > 170) {
+        case (true, false, false): return .red
+        case (false, true, false): return .green
+        case (false, false, true): return .blue
+        case (true, true, false): return .yellow
+        default: return .other
+        }
     }
 }
 

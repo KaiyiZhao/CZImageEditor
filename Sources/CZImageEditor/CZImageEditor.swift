@@ -193,10 +193,10 @@ extension CZImageEditor {
     }
     
     private var showingImage: some View {
-        Image(uiImage: vm.targetImage ?? UIColor.clear.uiImage())
-            .rotationEffect(Angle(degrees: vm.rotatedDegrees))
-            .scaleEffect(zoomScale)
-            .offset(panOffset)
+        PictureView(image: vm.targetImage ?? UIColor.clear.uiImage(),
+                    rotation: Angle(degrees: vm.rotatedDegrees),
+                    zoomScale: zoomScale,
+                    offset: panOffset)
             .opacity(showOriginalImage ? 0 : 1)
             .onAppear(perform: refreshLayoutAndPreviews)
     }

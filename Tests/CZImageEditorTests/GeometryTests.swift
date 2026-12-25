@@ -24,6 +24,14 @@ final class GeometryTests: XCTestCase {
         XCTAssertEqual(frame.minRatio(with: picture), 0.25)
     }
 
+    func testThereIsNoFrameWithoutImageOrLayout() {
+        let size = CGSize(width: 400, height: 600)
+        for frame in [FrameType.origin, .fourByThree, .square, .threeByFour, .circle] {
+            XCTAssertEqual(frame.frameSize(imageSize: .zero, campusSize: size), .zero)
+            XCTAssertEqual(frame.frameSize(imageSize: size, campusSize: .zero), .zero)
+        }
+    }
+
     func testFrameSizes() {
         let campus = CGSize(width: 400, height: 600)
         let image = CGSize(width: 1000, height: 500)
